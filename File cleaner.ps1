@@ -666,7 +666,7 @@ function Show-DuplicateReviewer {
         $rightDepth = Get-PathDepth -FullPath $current.Right
 
         $headerLabel.Text = "Duplicate $($state.Index + 1) of $($Pairs.Count)"
-        $depthLabel.Text = "Depths: Left $leftDepth vs Right $rightDepth — choose which to keep"
+        $depthLabel.Text = "Depths: Left $leftDepth vs Right $rightDepth - choose which to keep"
 
         & $populateSide $leftSide $current.Left $leftDepth
         & $populateSide $rightSide $current.Right $rightDepth
