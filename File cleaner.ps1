@@ -2,6 +2,11 @@ Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$ScriptDir = if (-not [string]::IsNullOrEmpty($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
+$ReviewJsonPath = [System.IO.Path]::Combine($ScriptDir, "review.json")
 
 $Folders = @(
     [System.IO.Path]::Combine($env:USERPROFILE, "Downloads"),
@@ -20,7 +25,6 @@ $BlacklistKeywords = @(
     "steam",
     "bambu studio",
     "bambu",
-    "3mf",
     "hackatime",
     "hack club",
     "wakatime",
@@ -40,13 +44,20 @@ $AutoKeepStems = @(
     "credits"
 )
 
-$ImageExts = @(".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
-$TextExts  = @(".txt", ".md", ".csv", ".py", ".json", ".log")
+$IgnoreParenTags = @("ams")
 
-$CopySuffixRegex  = [regex]::new("(?:\s*\([^()]+\))+$")
-$SingleParenRegex = [regex]::new("\s*\([^()]+\)")
-$BasketballVRegex = [regex]::new("\bbasketball\s*v\b", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-$TorWordRegex     = [regex]::new("\btor\b", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$ImageExts   = @(".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+$TextExts    = @(".txt", ".md", ".csv", ".py", ".json", ".log")
+$Model3DExts = @(".stl", ".obj", ".3mf", ".step", ".stp")
+
+$CopySuffixRegex      = [regex]::new("(?:\s*\([^()]+\))+$")
+$ParenGroupRegex      = [regex]::new("\(([^()]+)\)")
+$CopyWordRegex        = [regex]::new("^(?:copy(?:\s*\d+)?|\(\s*copy\s*\d*\s*\)|duplicate(?:\s*\d+)?)$", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$BasketballVRegex     = [regex]::new("\bbasketball\s*v\b", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$TorWordRegex         = [regex]::new("\btor\b", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$StepPointRegex       = [regex]::new("CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*\)", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$StepPolylineRegex    = [regex]::new("POLYLINE\s*\(\s*'[^']*'\s*,\s*\(\s*([^()]+)\s*\)", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+$StepEntityRefRegex   = [regex]::new("#(\d+)")
 
 # Black & purple palette
 $BgDark       = [System.Drawing.ColorTranslator]::FromHtml("#0c0914")
@@ -57,6 +68,103 @@ $PurpleBright = [System.Drawing.ColorTranslator]::FromHtml("#9f67ff")
 $PurpleDark   = [System.Drawing.ColorTranslator]::FromHtml("#4c1d95")
 $FgText       = [System.Drawing.ColorTranslator]::FromHtml("#f3e8ff")
 $FgMuted      = [System.Drawing.ColorTranslator]::FromHtml("#b794f4")
+
+function Get-PairKey {
+    param([string]$LeftPath, [string]$RightPath)
+    $a = [System.IO.Path]::GetFullPath($LeftPath).ToLowerInvariant()
+    $b = [System.IO.Path]::GetFullPath($RightPath).ToLowerInvariant()
+    if ([string]::Compare($a, $b, [System.StringComparison]::Ordinal) -le 0) {
+        return "$a||$b"
+    }
+    return "$b||$a"
+}
+
+function Load-ReviewStore {
+    param([string]$JsonPath)
+
+    $entries = New-Object System.Collections.Generic.List[object]
+    $seenKeys = @{}
+
+    if (Test-Path -LiteralPath $JsonPath) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($JsonPath, [System.Text.Encoding]::UTF8)
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
+                foreach ($item in @($parsed)) {
+                    if ($null -eq $item -or [string]::IsNullOrWhiteSpace($item.Left) -or [string]::IsNullOrWhiteSpace($item.Right)) {
+                        continue
+                    }
+                    $key = Get-PairKey -LeftPath $item.Left -RightPath $item.Right
+                    if (-not $seenKeys.ContainsKey($key)) {
+                        $seenKeys[$key] = $true
+                        $entries.Add([PSCustomObject]@{
+                            Left    = [System.IO.Path]::GetFullPath($item.Left)
+                            Right   = [System.IO.Path]::GetFullPath($item.Right)
+                            Reason  = if ($item.Reason) { [string]$item.Reason } else { "ui_keep_both" }
+                            SavedAt = if ($item.SavedAt) { [string]$item.SavedAt } else { "" }
+                        })
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Warning "[ERROR] Could not read review store '$JsonPath': $($_.Exception.Message)"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Path     = $JsonPath
+        Entries  = $entries
+        SeenKeys = $seenKeys
+    }
+}
+
+function Save-ReviewStore {
+    param($Store)
+
+    $jsonText = @($Store.Entries) | ConvertTo-Json -Depth 4
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            [System.IO.File]::WriteAllText($Store.Path, $jsonText, $utf8NoBom)
+            return
+        }
+        catch [System.IO.IOException] {
+            if ($attempt -eq 5) {
+                Write-Warning "[ERROR] Could not write '$($Store.Path)' after $attempt attempts (file in use): $($_.Exception.Message)"
+                return
+            }
+            Start-Sleep -Milliseconds (150 * $attempt)
+        }
+        catch {
+            Write-Warning "[ERROR] Could not write '$($Store.Path)': $($_.Exception.Message)"
+            return
+        }
+    }
+}
+
+function Add-KeptPairToStore {
+    param(
+        $Store,
+        [string]$LeftPath,
+        [string]$RightPath,
+        [string]$Reason
+    )
+    $key = Get-PairKey -LeftPath $LeftPath -RightPath $RightPath
+    if ($Store.SeenKeys.ContainsKey($key)) {
+        return $false
+    }
+    $Store.SeenKeys[$key] = $true
+    $Store.Entries.Add([PSCustomObject]@{
+        Left    = [System.IO.Path]::GetFullPath($LeftPath)
+        Right   = [System.IO.Path]::GetFullPath($RightPath)
+        Reason  = $Reason
+        SavedAt = (Get-Date).ToString("o")
+    })
+    Save-ReviewStore -Store $Store
+    return $true
+}
 
 function Test-ExcludedExt {
     param([string]$Path)
@@ -132,10 +240,40 @@ function Test-PhotoFile {
     return ($ImageExts -contains $ext)
 }
 
+function Test-ParenCopyIndicator {
+    param([string]$InnerText)
+    if ([string]::IsNullOrWhiteSpace($InnerText)) { return $false }
+    $trimmed = $InnerText.Trim()
+    $low = $trimmed.ToLowerInvariant()
+
+    if ($IgnoreParenTags -contains $low) {
+        return $false
+    }
+
+    $numVal = 0
+    if ([int]::TryParse($trimmed, [ref]$numVal)) {
+        return $true
+    }
+
+    if ($CopyWordRegex.IsMatch($low)) {
+        return $true
+    }
+
+    return $false
+}
+
 function Get-CopySuffixCount {
     param([string]$FullPath)
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($FullPath)
-    return $SingleParenRegex.Matches($stem).Count
+    $count = 0
+
+    foreach ($m in $ParenGroupRegex.Matches($stem)) {
+        if (Test-ParenCopyIndicator -InnerText $m.Groups[1].Value) {
+            $count++
+        }
+    }
+
+    return $count
 }
 
 function Get-PathDepth {
@@ -225,9 +363,13 @@ function Invoke-AutoBinOldDownloadsExe {
 }
 
 function Get-DuplicatePairs {
-    param([string[]]$TargetFolders)
+    param(
+        [string[]]$TargetFolders,
+        $ReviewStore
+    )
     $grouped = @{}
     $skippedBlacklisted = 0
+    $skippedReviewed = 0
     $scannedFiles = 0
 
     foreach ($folder in $TargetFolders) {
@@ -289,18 +431,32 @@ function Get-DuplicatePairs {
 
         $base = $sorted[0]
         for ($i = 1; $i -lt $sorted.Count; $i++) {
+            $left = $base
+            $right = $sorted[$i]
+            $pairKey = Get-PairKey -LeftPath $left -RightPath $right
+            if ($ReviewStore.SeenKeys.ContainsKey($pairKey)) {
+                $skippedReviewed++
+                continue
+            }
             $pairs.Add([PSCustomObject]@{
-                Left  = $base
-                Right = $sorted[$i]
+                Left  = $left
+                Right = $right
             })
         }
+    }
+
+    if ($skippedReviewed -gt 0) {
+        Write-Host "Skipped $skippedReviewed already-recorded pair(s) from review.json."
     }
 
     return $pairs
 }
 
 function Invoke-AutoPrunePairs {
-    param([System.Collections.Generic.List[object]]$Pairs)
+    param(
+        [System.Collections.Generic.List[object]]$Pairs,
+        $ReviewStore
+    )
 
     $remainingForUi = New-Object System.Collections.Generic.List[object]
     $trashedCount = 0
@@ -316,6 +472,7 @@ function Invoke-AutoPrunePairs {
 
         if ((Test-AutoKeepDoc -FullPath $left) -or (Test-AutoKeepDoc -FullPath $right)) {
             $keptBothDocs++
+            [void](Add-KeptPairToStore -Store $ReviewStore -LeftPath $left -RightPath $right -Reason "auto_keep_doc")
             Write-Host "[AUTO-KEPT BOTH - DOC] $left | $right"
             continue
         }
@@ -391,13 +548,493 @@ function Invoke-AutoPrunePairs {
     }
 
     if ($keptBothDocs -gt 0) {
-        Write-Host "Auto-kept both files for $keptBothDocs README/license/author pair(s)."
+        Write-Host "Auto-kept both files for $keptBothDocs README/license/author pair(s) (saved to review.json)."
     }
 
     return [PSCustomObject]@{
         RemainingForUi = $remainingForUi
         TrashedCount   = $trashedCount
     }
+}
+
+function Convert-HexColorToDrawingColor {
+    param(
+        [string]$Hex,
+        [System.Drawing.Color]$Fallback
+    )
+    if ([string]::IsNullOrWhiteSpace($Hex)) { return $Fallback }
+    $clean = $Hex.Trim().TrimStart('#')
+    if ($clean.Length -eq 8) {
+        $r = [Convert]::ToInt32($clean.Substring(0, 2), 16)
+        $g = [Convert]::ToInt32($clean.Substring(2, 2), 16)
+        $b = [Convert]::ToInt32($clean.Substring(4, 2), 16)
+        $a = [Convert]::ToInt32($clean.Substring(6, 2), 16)
+        $drawAlpha = [Math]::Max(55, $a)
+        return [System.Drawing.Color]::FromArgb($drawAlpha, $r, $g, $b)
+    }
+    elseif ($clean.Length -eq 6) {
+        $r = [Convert]::ToInt32($clean.Substring(0, 2), 16)
+        $g = [Convert]::ToInt32($clean.Substring(2, 2), 16)
+        $b = [Convert]::ToInt32($clean.Substring(4, 2), 16)
+        return [System.Drawing.Color]::FromArgb(185, $r, $g, $b)
+    }
+    return $Fallback
+}
+
+function Read-StepWireframeSegments {
+    param(
+        [string]$FilePath,
+        [int]$MaxSegments = 4500
+    )
+
+    $pointsById = @{}
+    $polylines = New-Object System.Collections.Generic.List[object]
+
+    $rawText = [System.IO.File]::ReadAllText($FilePath)
+    $statements = $rawText.Split(';')
+
+    foreach ($stmt in $statements) {
+        $trimmed = $stmt.Trim()
+        if (-not $trimmed.StartsWith("#")) { continue }
+        $eqIdx = $trimmed.IndexOf('=')
+        if ($eqIdx -lt 2) { continue }
+
+        $idStr = $trimmed.Substring(1, $eqIdx - 1).Trim()
+        $idVal = 0
+        if (-not [int]::TryParse($idStr, [ref]$idVal)) { continue }
+        $rhs = $trimmed.Substring($eqIdx + 1)
+
+        if ($rhs.IndexOf("CARTESIAN_POINT", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $mPt = $StepPointRegex.Match($rhs)
+            if ($mPt.Success) {
+                $pointsById[$idVal] = @(
+                    [double]$mPt.Groups[1].Value,
+                    [double]$mPt.Groups[2].Value,
+                    [double]$mPt.Groups[3].Value
+                )
+            }
+        }
+        elseif ($rhs.IndexOf("POLYLINE", [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $mPoly = $StepPolylineRegex.Match($rhs)
+            if ($mPoly.Success) {
+                $refs = New-Object System.Collections.Generic.List[int]
+                foreach ($mRef in $StepEntityRefRegex.Matches($mPoly.Groups[1].Value)) {
+                    $refId = 0
+                    if ([int]::TryParse($mRef.Groups[1].Value, [ref]$refId)) {
+                        $refs.Add($refId)
+                    }
+                }
+                if ($refs.Count -ge 2) {
+                    $polylines.Add($refs)
+                }
+            }
+        }
+    }
+
+    $segments = New-Object System.Collections.Generic.List[object]
+    $defaultColor = [System.Drawing.Color]::FromArgb(215, 159, 103, 255)
+
+    foreach ($poly in $polylines) {
+        for ($i = 0; $i -lt ($poly.Count - 1); $i++) {
+            $idA = $poly[$i]
+            $idB = $poly[$i + 1]
+            if ($pointsById.ContainsKey($idA) -and $pointsById.ContainsKey($idB)) {
+                $segments.Add([PSCustomObject]@{
+                    Start = $pointsById[$idA]
+                    End   = $pointsById[$idB]
+                    Color = $defaultColor
+                })
+                if ($segments.Count -ge $MaxSegments) { return $segments }
+            }
+        }
+    }
+
+    if ($segments.Count -eq 0 -and $pointsById.Count -ge 2) {
+        $allPts = @($pointsById.Values)
+        $step = [Math]::Max(1, [int][Math]::Floor($allPts.Count / [Math]::Max(1, $MaxSegments)))
+        for ($i = 0; $i -lt ($allPts.Count - 1); $i += $step) {
+            $segments.Add([PSCustomObject]@{
+                Start = $allPts[$i]
+                End   = $allPts[$i + 1]
+                Color = $defaultColor
+            })
+            if ($segments.Count -ge $MaxSegments) { break }
+        }
+    }
+
+    return $segments
+}
+
+function Read-MeshTriangles {
+    param(
+        [string]$FilePath,
+        [int]$MaxTriangles = 4500
+    )
+
+    $ext = [System.IO.Path]::GetExtension($FilePath).ToLowerInvariant()
+    $tris = New-Object System.Collections.Generic.List[object]
+    $defaultColor = [System.Drawing.Color]::FromArgb(185, 159, 103, 255)
+
+    if ($ext -eq ".3mf") {
+        $zip = $null
+        try {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($FilePath)
+            $modelEntries = @($zip.Entries | Where-Object {
+                $_.FullName.ToLowerInvariant().EndsWith(".model") -or
+                $_.FullName.ToLowerInvariant().EndsWith(".3dmodel")
+            })
+
+            $palette = @{}
+
+            foreach ($entry in $modelEntries) {
+                $stream = $entry.Open()
+                try {
+                    $reader = New-Object System.IO.StreamReader($stream)
+                    $xmlText = $reader.ReadToEnd()
+                    $reader.Close()
+                }
+                finally {
+                    $stream.Dispose()
+                }
+
+                [xml]$doc = $xmlText
+                $nsmgr = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+                $nsmgr.AddNamespace("m", "http://schemas.microsoft.com/3dmanufacturing/core/2015/02")
+                $nsmgr.AddNamespace("mat", "http://schemas.microsoft.com/3dmanufacturing/material/2015/02")
+
+                foreach ($bg in $doc.SelectNodes("//mat:colorgroup", $nsmgr)) {
+                    $gid = $bg.GetAttribute("id")
+                    $idx = 0
+                    foreach ($cNode in $bg.SelectNodes("mat:color", $nsmgr)) {
+                        $cHex = $cNode.GetAttribute("color")
+                        if (-not [string]::IsNullOrEmpty($gid) -and -not [string]::IsNullOrEmpty($cHex)) {
+                            $palette["$gid`:$idx"] = Convert-HexColorToDrawingColor -Hex $cHex -Fallback $defaultColor
+                        }
+                        $idx++
+                    }
+                }
+
+                foreach ($bb in $doc.SelectNodes("//mat:base", $nsmgr)) {
+                    $parentGroup = $bb.ParentNode
+                    $gid = if ($null -ne $parentGroup) { $parentGroup.GetAttribute("id") } else { "" }
+                    $dColor = $bb.GetAttribute("displaycolor")
+                    if (-not [string]::IsNullOrEmpty($gid) -and -not [string]::IsNullOrEmpty($dColor)) {
+                        $palette[$gid] = Convert-HexColorToDrawingColor -Hex $dColor -Fallback $defaultColor
+                    }
+                }
+
+                foreach ($obj in $doc.SelectNodes("//m:object", $nsmgr)) {
+                    $objPid = $obj.GetAttribute("pid")
+                    $objPIndex = $obj.GetAttribute("pindex")
+                    $objColor = $defaultColor
+
+                    if (-not [string]::IsNullOrEmpty($objPid) -and -not [string]::IsNullOrEmpty($objPIndex) -and $palette.ContainsKey("$objPid`:$objPIndex")) {
+                        $objColor = $palette["$objPid`:$objPIndex"]
+                    }
+                    elseif (-not [string]::IsNullOrEmpty($objPid) -and $palette.ContainsKey($objPid)) {
+                        $objColor = $palette[$objPid]
+                    }
+
+                    $meshNode = $obj.SelectSingleNode("m:mesh", $nsmgr)
+                    if ($null -eq $meshNode) { continue }
+
+                    $verts = New-Object System.Collections.Generic.List[object]
+                    foreach ($vNode in $meshNode.SelectNodes("m:vertices/m:vertex", $nsmgr)) {
+                        $verts.Add(@(
+                            [double]$vNode.GetAttribute("x"),
+                            [double]$vNode.GetAttribute("y"),
+                            [double]$vNode.GetAttribute("z")
+                        ))
+                    }
+
+                    $triNodes = $meshNode.SelectNodes("m:triangles/m:triangle", $nsmgr)
+                    if ($null -eq $triNodes -or $triNodes.Count -eq 0 -or $verts.Count -eq 0) { continue }
+
+                    $step = [Math]::Max(1, [int][Math]::Floor($triNodes.Count / $MaxTriangles))
+                    for ($tIdx = 0; $tIdx -lt $triNodes.Count; $tIdx += $step) {
+                        $tNode = $triNodes.Item($tIdx)
+                        $i1 = [int]$tNode.GetAttribute("v1")
+                        $i2 = [int]$tNode.GetAttribute("v2")
+                        $i3 = [int]$tNode.GetAttribute("v3")
+                        if ($i1 -ge 0 -and $i1 -lt $verts.Count -and
+                            $i2 -ge 0 -and $i2 -lt $verts.Count -and
+                            $i3 -ge 0 -and $i3 -lt $verts.Count) {
+
+                            $triColor = $objColor
+                            $tPid = $tNode.GetAttribute("pid")
+                            $tP1 = $tNode.GetAttribute("p1")
+                            if (-not [string]::IsNullOrEmpty($tPid) -and -not [string]::IsNullOrEmpty($tP1) -and $palette.ContainsKey("$tPid`:$tP1")) {
+                                $triColor = $palette["$tPid`:$tP1"]
+                            }
+                            elseif (-not [string]::IsNullOrEmpty($tPid) -and $palette.ContainsKey($tPid)) {
+                                $triColor = $palette[$tPid]
+                            }
+
+                            $tris.Add([PSCustomObject]@{
+                                Verts = @($verts[$i1], $verts[$i2], $verts[$i3])
+                                Color = $triColor
+                            })
+                        }
+                        if ($tris.Count -ge $MaxTriangles) { break }
+                    }
+                    if ($tris.Count -ge $MaxTriangles) { break }
+                }
+                if ($tris.Count -ge $MaxTriangles) { break }
+            }
+        }
+        finally {
+            if ($null -ne $zip) { $zip.Dispose() }
+        }
+        return $tris
+    }
+
+    if ($ext -eq ".stl") {
+        $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+        if ($bytes.Length -ge 84) {
+            $triCount = [System.BitConverter]::ToUInt32($bytes, 80)
+            $expectedLen = 84 + ([long]$triCount * 50)
+            if ($triCount -gt 0 -and $expectedLen -eq $bytes.Length) {
+                $step = [Math]::Max(1, [int][Math]::Floor($triCount / $MaxTriangles))
+                for ($i = 0; $i -lt $triCount; $i += $step) {
+                    $offset = 84 + ($i * 50)
+                    $v1 = @(
+                        [System.BitConverter]::ToSingle($bytes, $offset + 12),
+                        [System.BitConverter]::ToSingle($bytes, $offset + 16),
+                        [System.BitConverter]::ToSingle($bytes, $offset + 20)
+                    )
+                    $v2 = @(
+                        [System.BitConverter]::ToSingle($bytes, $offset + 24),
+                        [System.BitConverter]::ToSingle($bytes, $offset + 28),
+                        [System.BitConverter]::ToSingle($bytes, $offset + 32)
+                    )
+                    $v3 = @(
+                        [System.BitConverter]::ToSingle($bytes, $offset + 36),
+                        [System.BitConverter]::ToSingle($bytes, $offset + 40),
+                        [System.BitConverter]::ToSingle($bytes, $offset + 44)
+                    )
+                    $tris.Add([PSCustomObject]@{
+                        Verts = @($v1, $v2, $v3)
+                        Color = $defaultColor
+                    })
+                }
+                return $tris
+            }
+        }
+
+        $currentVerts = New-Object System.Collections.Generic.List[object]
+        foreach ($line in [System.IO.File]::ReadLines($FilePath)) {
+            $trimmed = $line.Trim()
+            if ($trimmed.StartsWith("vertex ", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $parts = $trimmed.Split(@(' ', "`t"), [System.StringSplitOptions]::RemoveEmptyEntries)
+                if ($parts.Length -ge 4) {
+                    $currentVerts.Add(@([double]$parts[1], [double]$parts[2], [double]$parts[3]))
+                    if ($currentVerts.Count -eq 3) {
+                        $tris.Add([PSCustomObject]@{
+                            Verts = @($currentVerts[0], $currentVerts[1], $currentVerts[2])
+                            Color = $defaultColor
+                        })
+                        $currentVerts.Clear()
+                        if ($tris.Count -ge $MaxTriangles) { break }
+                    }
+                }
+            }
+        }
+        return $tris
+    }
+
+    if ($ext -eq ".obj") {
+        $verts = New-Object System.Collections.Generic.List[object]
+        $rawFaces = New-Object System.Collections.Generic.List[object]
+
+        foreach ($line in [System.IO.File]::ReadLines($FilePath)) {
+            $trimmed = $line.Trim()
+            if ($trimmed.StartsWith("v ", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $parts = $trimmed.Split(@(' ', "`t"), [System.StringSplitOptions]::RemoveEmptyEntries)
+                if ($parts.Length -ge 4) {
+                    $verts.Add(@([double]$parts[1], [double]$parts[2], [double]$parts[3]))
+                }
+            }
+            elseif ($trimmed.StartsWith("f ", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $parts = $trimmed.Split(@(' ', "`t"), [System.StringSplitOptions]::RemoveEmptyEntries)
+                if ($parts.Length -ge 4) {
+                    $idxList = New-Object System.Collections.Generic.List[int]
+                    for ($p = 1; $p -lt $parts.Length; $p++) {
+                        $token = $parts[$p].Split('/')[0]
+                        $vIdx = 0
+                        if ([int]::TryParse($token, [ref]$vIdx)) {
+                            if ($vIdx -lt 0) { $vIdx = $verts.Count + $vIdx } else { $vIdx = $vIdx - 1 }
+                            if ($vIdx -ge 0 -and $vIdx -lt $verts.Count) {
+                                $idxList.Add($vIdx)
+                            }
+                        }
+                    }
+                    if ($idxList.Count -ge 3) {
+                        for ($k = 1; $k -lt ($idxList.Count - 1); $k++) {
+                            $rawFaces.Add(@($idxList[0], $idxList[$k], $idxList[$k + 1]))
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($rawFaces.Count -gt 0) {
+            $step = [Math]::Max(1, [int][Math]::Floor($rawFaces.Count / $MaxTriangles))
+            for ($f = 0; $f -lt $rawFaces.Count; $f += $step) {
+                $face = $rawFaces[$f]
+                $tris.Add([PSCustomObject]@{
+                    Verts = @($verts[$face[0]], $verts[$face[1]], $verts[$face[2]])
+                    Color = $defaultColor
+                })
+            }
+        }
+    }
+
+    return $tris
+}
+
+function New-Model3DPreviewBitmap {
+    param(
+        [string]$FilePath,
+        [int]$Width = 360,
+        [int]$Height = 240
+    )
+
+    $ext = [System.IO.Path]::GetExtension($FilePath).ToLowerInvariant()
+    $isStep = ($ext -eq ".step" -or $ext -eq ".stp")
+
+    $tris = $null
+    $segments = $null
+
+    if ($isStep) {
+        $segments = Read-StepWireframeSegments -FilePath $FilePath
+        if ($null -eq $segments -or $segments.Count -eq 0) { return $null }
+    }
+    else {
+        $tris = Read-MeshTriangles -FilePath $FilePath
+        if ($null -eq $tris -or $tris.Count -eq 0) { return $null }
+    }
+
+    $minX = [double]::PositiveInfinity; $minY = [double]::PositiveInfinity; $minZ = [double]::PositiveInfinity
+    $maxX = [double]::NegativeInfinity; $maxY = [double]::NegativeInfinity; $maxZ = [double]::NegativeInfinity
+
+    if ($isStep) {
+        foreach ($s in $segments) {
+            foreach ($pt in @($s.Start, $s.End)) {
+                if ($pt[0] -lt $minX) { $minX = $pt[0] }
+                if ($pt[1] -lt $minY) { $minY = $pt[1] }
+                if ($pt[2] -lt $minZ) { $minZ = $pt[2] }
+                if ($pt[0] -gt $maxX) { $maxX = $pt[0] }
+                if ($pt[1] -gt $maxY) { $maxY = $pt[1] }
+                if ($pt[2] -gt $maxZ) { $maxZ = $pt[2] }
+            }
+        }
+    }
+    else {
+        foreach ($t in $tris) {
+            foreach ($v in $t.Verts) {
+                if ($v[0] -lt $minX) { $minX = $v[0] }
+                if ($v[1] -lt $minY) { $minY = $v[1] }
+                if ($v[2] -lt $minZ) { $minZ = $v[2] }
+                if ($v[0] -gt $maxX) { $maxX = $v[0] }
+                if ($v[1] -gt $maxY) { $maxY = $v[1] }
+                if ($v[2] -gt $maxZ) { $maxZ = $v[2] }
+            }
+        }
+    }
+
+    $cx = ($minX + $maxX) / 2.0
+    $cy = ($minY + $maxY) / 2.0
+    $cz = ($minZ + $maxZ) / 2.0
+    $span = [Math]::Max(1e-6, [Math]::Max(($maxX - $minX), [Math]::Max(($maxY - $minY), ($maxZ - $minZ))))
+
+    $yaw = 0.65
+    $pitch = -0.52
+    $cosY = [Math]::Cos($yaw); $sinY = [Math]::Sin($yaw)
+    $cosP = [Math]::Cos($pitch); $sinP = [Math]::Sin($pitch)
+
+    $scale = ([Math]::Min($Width, $Height) * 0.62) / $span
+    $halfW = $Width / 2.0
+    $halfH = $Height / 2.0
+
+    $bmp = New-Object System.Drawing.Bitmap($Width, $Height)
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    $brushes = @{}
+    $pens = @{}
+
+    try {
+        $gfx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $gfx.Clear($BgDark)
+
+        $labelBrush = New-Object System.Drawing.SolidBrush($FgMuted)
+        $labelFont = New-Object System.Drawing.Font("Segoe UI", 8)
+
+        try {
+            $extUpper = $ext.TrimStart('.').ToUpperInvariant()
+
+            if ($isStep) {
+                $stepPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(220, 159, 103, 255), 1.1)
+                try {
+                    foreach ($s in $segments) {
+                        $sx = $s.Start[0] - $cx; $sy = $s.Start[1] - $cy; $sz = $s.Start[2] - $cz
+                        $sx1 = ($sx * $cosY) + ($sz * $sinY)
+                        $sz1 = (-$sx * $sinY) + ($sz * $cosY)
+                        $sy2 = ($sy * $cosP) - ($sz1 * $sinP)
+
+                        $ex = $s.End[0] - $cx; $ey = $s.End[1] - $cy; $ez = $s.End[2] - $cz
+                        $ex1 = ($ex * $cosY) + ($ez * $sinY)
+                        $ez1 = (-$ex * $sinY) + ($ez * $cosY)
+                        $ey2 = ($ey * $cosP) - ($ez1 * $sinP)
+
+                        $p1 = New-Object System.Drawing.PointF([float]($halfW + ($sx1 * $scale)), [float]($halfH - ($sy2 * $scale)))
+                        $p2 = New-Object System.Drawing.PointF([float]($halfW + ($ex1 * $scale)), [float]($halfH - ($ey2 * $scale)))
+                        $gfx.DrawLine($stepPen, $p1, $p2)
+                    }
+                }
+                finally {
+                    $stepPen.Dispose()
+                }
+                $gfx.DrawString("$extUpper Preview ($($segments.Count) segs)", $labelFont, $labelBrush, 8, 6)
+            }
+            else {
+                foreach ($t in $tris) {
+                    $argb = $t.Color.ToArgb()
+                    if (-not $brushes.ContainsKey($argb)) {
+                        $brushes[$argb] = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(75, $t.Color.R, $t.Color.G, $t.Color.B))
+                        $pens[$argb] = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(215, $t.Color.R, $t.Color.G, $t.Color.B), 1.0)
+                    }
+
+                    $pts = New-Object System.Drawing.PointF[] 3
+                    for ($i = 0; $i -lt 3; $i++) {
+                        $x = $t.Verts[$i][0] - $cx
+                        $y = $t.Verts[$i][1] - $cy
+                        $z = $t.Verts[$i][2] - $cz
+
+                        $x1 = ($x * $cosY) + ($z * $sinY)
+                        $z1 = (-$x * $sinY) + ($z * $cosY)
+                        $y2 = ($y * $cosP) - ($z1 * $sinP)
+
+                        $px = $halfW + ($x1 * $scale)
+                        $py = $halfH - ($y2 * $scale)
+                        $pts[$i] = New-Object System.Drawing.PointF([float]$px, [float]$py)
+                    }
+                    $gfx.FillPolygon($brushes[$argb], $pts)
+                    $gfx.DrawPolygon($pens[$argb], $pts)
+                }
+                $gfx.DrawString("$extUpper Preview ($($tris.Count) tris)", $labelFont, $labelBrush, 8, 6)
+            }
+        }
+        finally {
+            foreach ($b in $brushes.Values) { $b.Dispose() }
+            foreach ($p in $pens.Values) { $p.Dispose() }
+            $labelBrush.Dispose()
+            $labelFont.Dispose()
+        }
+    }
+    finally {
+        $gfx.Dispose()
+    }
+
+    return $bmp
 }
 
 function Format-FileSize {
@@ -415,6 +1052,7 @@ function Format-FileSize {
 
 function Open-FileExternally {
     param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($FilePath)) { return }
     try {
         Start-Process -FilePath $FilePath
     }
@@ -429,12 +1067,15 @@ function Open-FileExternally {
 }
 
 function Show-DuplicateReviewer {
-    param([System.Collections.Generic.List[object]]$Pairs)
+    param(
+        [System.Collections.Generic.List[object]]$Pairs,
+        $ReviewStore
+    )
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Duplicate File Reviewer"
-    $form.Size = New-Object System.Drawing.Size(900, 620)
-    $form.MinimumSize = New-Object System.Drawing.Size(760, 520)
+    $form.Size = New-Object System.Drawing.Size(980, 650)
+    $form.MinimumSize = New-Object System.Drawing.Size(820, 550)
     $form.BackColor = $BgDark
     $form.ForeColor = $FgText
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
@@ -460,32 +1101,44 @@ function Show-DuplicateReviewer {
     $actionsPanel.Dock = [System.Windows.Forms.DockStyle]::Bottom
     $actionsPanel.Height = 62
     $actionsPanel.BackColor = $BgDark
+    $actionsPanel.Padding = New-Object System.Windows.Forms.Padding(12, 12, 12, 12)
 
-    $btnBinLeft = New-Object System.Windows.Forms.Button
-    $btnBinLeft.Text = "Bin Left (Keep Right)"
-    $btnBinLeft.Size = New-Object System.Drawing.Size(165, 36)
-    $btnBinLeft.BackColor = $PurpleAccent
-    $btnBinLeft.ForeColor = $FgText
-    $btnBinLeft.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-    $btnBinLeft.FlatAppearance.BorderColor = $PurpleBright
+    # Side buttons: Keep Left on the far left, Keep Right on the far right
+    $btnKeepLeft = New-Object System.Windows.Forms.Button
+    $btnKeepLeft.Text = "Keep Left"
+    $btnKeepLeft.Size = New-Object System.Drawing.Size(130, 36)
+    $btnKeepLeft.Location = New-Object System.Drawing.Point(12, 12)
+    $btnKeepLeft.BackColor = $PurpleAccent
+    $btnKeepLeft.ForeColor = $FgText
+    $btnKeepLeft.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnKeepLeft.FlatAppearance.BorderColor = $PurpleBright
 
-    $btnSkip = New-Object System.Windows.Forms.Button
-    $btnSkip.Text = "Keep Both / Skip"
-    $btnSkip.Size = New-Object System.Drawing.Size(150, 36)
-    $btnSkip.BackColor = $BgElevated
-    $btnSkip.ForeColor = $FgText
-    $btnSkip.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-    $btnSkip.FlatAppearance.BorderColor = $PurpleDark
+    $btnKeepRight = New-Object System.Windows.Forms.Button
+    $btnKeepRight.Text = "Keep Right"
+    $btnKeepRight.Size = New-Object System.Drawing.Size(130, 36)
+    $btnKeepRight.BackColor = $PurpleAccent
+    $btnKeepRight.ForeColor = $FgText
+    $btnKeepRight.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnKeepRight.FlatAppearance.BorderColor = $PurpleBright
 
-    $btnBinRight = New-Object System.Windows.Forms.Button
-    $btnBinRight.Text = "Bin Right (Keep Left)"
-    $btnBinRight.Size = New-Object System.Drawing.Size(165, 36)
-    $btnBinRight.BackColor = $PurpleAccent
-    $btnBinRight.ForeColor = $FgText
-    $btnBinRight.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-    $btnBinRight.FlatAppearance.BorderColor = $PurpleBright
+    # Center buttons: Keep Both and Bin Both in the middle
+    $btnKeepBoth = New-Object System.Windows.Forms.Button
+    $btnKeepBoth.Text = "Keep Both"
+    $btnKeepBoth.Size = New-Object System.Drawing.Size(125, 36)
+    $btnKeepBoth.BackColor = $BgElevated
+    $btnKeepBoth.ForeColor = $FgText
+    $btnKeepBoth.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnKeepBoth.FlatAppearance.BorderColor = $PurpleDark
 
-    $actionsPanel.Controls.AddRange(@($btnBinLeft, $btnSkip, $btnBinRight))
+    $btnBinBoth = New-Object System.Windows.Forms.Button
+    $btnBinBoth.Text = "Bin Both"
+    $btnBinBoth.Size = New-Object System.Drawing.Size(125, 36)
+    $btnBinBoth.BackColor = $PurpleDark
+    $btnBinBoth.ForeColor = $FgText
+    $btnBinBoth.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnBinBoth.FlatAppearance.BorderColor = $PurpleBright
+
+    $actionsPanel.Controls.AddRange(@($btnKeepLeft, $btnKeepBoth, $btnBinBoth, $btnKeepRight))
 
     $centerLayout = New-Object System.Windows.Forms.TableLayoutPanel
     $centerLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -514,14 +1167,21 @@ function Show-DuplicateReviewer {
         $info.ForeColor = $FgText
         $info.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 
+        # Open File button sits directly under the preview box
         $openBtn = New-Object System.Windows.Forms.Button
-        $openBtn.Text = "Open Externally"
+        $openBtn.Text = "Open File"
         $openBtn.Dock = [System.Windows.Forms.DockStyle]::Bottom
-        $openBtn.Height = 32
+        $openBtn.Height = 34
         $openBtn.BackColor = $BgElevated
         $openBtn.ForeColor = $FgText
         $openBtn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
         $openBtn.FlatAppearance.BorderColor = $PurpleAccent
+        $openBtn.Add_Click({
+            $targetPath = [string]$this.Tag
+            if (-not [string]::IsNullOrWhiteSpace($targetPath)) {
+                Open-FileExternally -FilePath $targetPath
+            }
+        })
 
         $previewPanel = New-Object System.Windows.Forms.Panel
         $previewPanel.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -567,16 +1227,24 @@ function Show-DuplicateReviewer {
     $form.Controls.Add($headerLabel)
     $form.Controls.Add($actionsPanel)
 
-    $centerButtons = {
-        $totalWidth = $btnBinLeft.Width + $btnSkip.Width + $btnBinRight.Width + 24
-        $startX = [Math]::Max(10, [int](($actionsPanel.Width - $totalWidth) / 2))
+    $layoutActionButtons = {
+        $margin = 12
+        $gap = 12
         $y = 12
-        $btnBinLeft.Location = New-Object System.Drawing.Point($startX, $y)
-        $btnSkip.Location = New-Object System.Drawing.Point(($startX + $btnBinLeft.Width + 12), $y)
-        $btnBinRight.Location = New-Object System.Drawing.Point(($startX + $btnBinLeft.Width + $btnSkip.Width + 24), $y)
+        $btnKeepLeft.Location = New-Object System.Drawing.Point($margin, $y)
+        $btnKeepRight.Location = New-Object System.Drawing.Point([Math]::Max($margin, ($actionsPanel.Width - $btnKeepRight.Width - $margin)), $y)
+
+        $centerGroupWidth = $btnKeepBoth.Width + $btnBinBoth.Width + $gap
+        $minCenterX = $btnKeepLeft.Right + $gap
+        $maxCenterX = $btnKeepRight.Left - $gap - $centerGroupWidth
+        $idealCenterX = [int](($actionsPanel.Width - $centerGroupWidth) / 2)
+        $centerX = [Math]::Max($minCenterX, [Math]::Min($maxCenterX, $idealCenterX))
+
+        $btnKeepBoth.Location = New-Object System.Drawing.Point($centerX, $y)
+        $btnBinBoth.Location  = New-Object System.Drawing.Point(($centerX + $btnKeepBoth.Width + $gap), $y)
     }
-    $actionsPanel.Add_Resize($centerButtons)
-    & $centerButtons
+    $actionsPanel.Add_Resize($layoutActionButtons)
+    & $layoutActionButtons
 
     $state = @{
         Index = 0
@@ -596,12 +1264,7 @@ function Show-DuplicateReviewer {
         $sizeStr = Format-FileSize -Bytes $infoObj.Length
 
         $Side.Info.Text = "File: $($infoObj.Name)`nPath: $FilePath`nDepth: $Depth levels | Size: $sizeStr`nModified: $mtimeStr"
-
         $Side.OpenBtn.Tag = $FilePath
-        $Side.OpenBtn.Remove_Click
-        $Side.OpenBtn.Add_Click({
-            Open-FileExternally -FilePath $this.Tag
-        })
 
         $ext = $infoObj.Extension.ToLowerInvariant()
         if ($ImageExts -contains $ext) {
@@ -613,6 +1276,20 @@ function Show-DuplicateReviewer {
                 $Side.PicBox.Visible = $true
                 $Side.TextPreview.Visible = $false
                 return
+            }
+            catch { }
+        }
+        elseif ($Model3DExts -contains $ext) {
+            try {
+                $w = [Math]::Max(240, $Side.PicBox.Width)
+                $h = [Math]::Max(160, $Side.PicBox.Height)
+                $meshBmp = New-Model3DPreviewBitmap -FilePath $FilePath -Width $w -Height $h
+                if ($null -ne $meshBmp) {
+                    $Side.PicBox.Image = $meshBmp
+                    $Side.PicBox.Visible = $true
+                    $Side.TextPreview.Visible = $false
+                    return
+                }
             }
             catch { }
         }
@@ -637,7 +1314,7 @@ function Show-DuplicateReviewer {
         $Side.TextPreview.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
         $Side.TextPreview.ForeColor = $FgMuted
         $extLabel = if ([string]::IsNullOrEmpty($ext)) { "file" } else { $ext }
-        $Side.TextPreview.Text = "No inline preview for $extLabel`nClick 'Open Externally' to view."
+        $Side.TextPreview.Text = "No inline preview for $extLabel`nClick 'Open File' to view."
         $Side.TextPreview.Visible = $true
     }
 
@@ -695,9 +1372,45 @@ function Show-DuplicateReviewer {
         & $loadPair
     }
 
-    $btnBinLeft.Add_Click({ & $deleteSide 0 })
-    $btnBinRight.Add_Click({ & $deleteSide 1 })
-    $btnSkip.Add_Click({
+    $deleteBoth = {
+        if ($state.Index -ge $Pairs.Count) { return }
+        $current = $Pairs[$state.Index]
+        $errors = New-Object System.Collections.Generic.List[string]
+
+        foreach ($target in @($current.Left, $current.Right)) {
+            if (Test-Path -LiteralPath $target) {
+                try {
+                    Move-ToBin -FullPath $target
+                }
+                catch {
+                    $errors.Add("${target}: $($_.Exception.Message)")
+                }
+            }
+        }
+
+        if ($errors.Count -gt 0) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Could not send one or both files to bin:`n$($errors -join "`n")",
+                "Error",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+            return
+        }
+
+        $state.Index++
+        & $loadPair
+    }
+
+    # Keep Left bins Right (index 1); Keep Right bins Left (index 0)
+    $btnKeepLeft.Add_Click({ & $deleteSide 1 })
+    $btnKeepRight.Add_Click({ & $deleteSide 0 })
+    $btnBinBoth.Add_Click($deleteBoth)
+    $btnKeepBoth.Add_Click({
+        if ($state.Index -lt $Pairs.Count) {
+            $current = $Pairs[$state.Index]
+            [void](Add-KeptPairToStore -Store $ReviewStore -LeftPath $current.Left -RightPath $current.Right -Reason "ui_keep_both")
+        }
         $state.Index++
         & $loadPair
     })
@@ -712,26 +1425,44 @@ function Show-DuplicateReviewer {
 }
 
 function Main {
-    $exeTrashed = Invoke-AutoBinOldDownloadsExe -DownloadsDir $DownloadsFolder
-    if ($exeTrashed -gt 0) {
-        Write-Host "Sent $exeTrashed old .exe file(s) in Downloads to the bin."
-    }
-
-    $pairs = Get-DuplicatePairs -TargetFolders $Folders
-    if ($pairs.Count -eq 0) {
-        Write-Host "No duplicate files found."
+    $mutexCreated = $false
+    $mutex = New-Object System.Threading.Mutex($true, "Global\FileCleanerDuplicateReviewerMutex", [ref]$mutexCreated)
+    if (-not $mutexCreated) {
+        Write-Host "Another instance of File cleaner is already running. Exiting duplicate run."
+        $mutex.Dispose()
         return
     }
 
-    $pruneResult = Invoke-AutoPrunePairs -Pairs $pairs
-    Write-Host "Sent $($pruneResult.TrashedCount) duplicate file(s) to the Recycle Bin/Trash."
+    try {
+        $reviewStore = Load-ReviewStore -JsonPath $ReviewJsonPath
 
-    if ($pruneResult.RemainingForUi.Count -eq 0) {
-        Write-Host "No remaining duplicate pairs left for UI review."
-        return
+        $exeTrashed = Invoke-AutoBinOldDownloadsExe -DownloadsDir $DownloadsFolder
+        if ($exeTrashed -gt 0) {
+            Write-Host "Sent $exeTrashed old .exe file(s) in Downloads to the bin."
+        }
+
+        $pairs = Get-DuplicatePairs -TargetFolders $Folders -ReviewStore $reviewStore
+        if ($pairs.Count -eq 0) {
+            Write-Host "No duplicate files found."
+            return
+        }
+
+        $pruneResult = Invoke-AutoPrunePairs -Pairs $pairs -ReviewStore $reviewStore
+        Write-Host "Sent $($pruneResult.TrashedCount) duplicate file(s) to the Recycle Bin/Trash."
+
+        if ($pruneResult.RemainingForUi.Count -eq 0) {
+            Write-Host "No remaining duplicate pairs left for UI review."
+            return
+        }
+
+        Show-DuplicateReviewer -Pairs $pruneResult.RemainingForUi -ReviewStore $reviewStore
     }
-
-    Show-DuplicateReviewer -Pairs $pruneResult.RemainingForUi
+    finally {
+        if ($mutexCreated) {
+            try { $mutex.ReleaseMutex() } catch { }
+        }
+        $mutex.Dispose()
+    }
 }
 
 Main
