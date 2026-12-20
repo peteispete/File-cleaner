@@ -80,7 +80,7 @@ function Get-PairKey {
     return "$b||$a"
 }
 
-function Load-ReviewStore {
+function Import-ReviewStore {
     param([string]$JsonPath)
 
     $entries = New-Object System.Collections.Generic.List[object]
@@ -167,7 +167,7 @@ function Add-KeptPairToStore {
     return $true
 }
 
-function Load-ScanCache {
+function Import-ScanCache {
     param([string]$CachePath)
 
     $dirs = @{}
@@ -493,7 +493,6 @@ function Get-DuplicatePairs {
 
                 # Fast path: directory timestamp unchanged and all previously cached files in it still exist
                 if ($dirUnchanged) {
-                    $dirPrefix = $dirFull.TrimEnd('\', '/') + '\'
                     $cachedInDir = @($ScanCache.Files.Values | Where-Object {
                         $p = $_.Path
                         $parent = [System.IO.Path]::GetDirectoryName($p)
@@ -503,7 +502,6 @@ function Get-DuplicatePairs {
                     if ($cachedInDir.Count -gt 0) {
                         $allValid = $true
                         foreach ($cf in $cachedInDir) {
-                            $cfKey = $cf.Path.ToLowerInvariant()
                             if (-not [System.IO.File]::Exists($cf.Path)) {
                                 $allValid = $false
                                 break
@@ -1650,8 +1648,8 @@ function Main {
     }
 
     try {
-        $reviewStore = Load-ReviewStore -JsonPath $ReviewJsonPath
-        $scanCache = Load-ScanCache -CachePath $ScanCacheJsonPath
+        $reviewStore = Import-ReviewStore -JsonPath $ReviewJsonPath
+        $scanCache = Import-ScanCache -CachePath $ScanCacheJsonPath
 
         $exeTrashed = Invoke-AutoBinOldDownloadsExe -DownloadsDir $DownloadsFolder
         if ($exeTrashed -gt 0) {
