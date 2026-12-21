@@ -172,6 +172,7 @@ function Import-ScanCache {
 
     $dirs = @{}
     $files = @{}
+    $filesByDir = @{}
 
     if (Test-Path -LiteralPath $CachePath) {
         try {
@@ -180,19 +181,40 @@ function Import-ScanCache {
                 $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
                 if ($null -ne $parsed.Dirs) {
                     foreach ($prop in $parsed.Dirs.PSObject.Properties) {
-                        $dirs[$prop.Name.ToLowerInvariant()] = [long]$prop.Value
+                        if ($null -ne $prop.Value) {
+                            $dirs[$prop.Name.ToLowerInvariant()] = [long]$prop.Value
+                        }
                     }
                 }
                 if ($null -ne $parsed.Files) {
                     foreach ($prop in $parsed.Files.PSObject.Properties) {
                         $fVal = $prop.Value
-                        $files[$prop.Name.ToLowerInvariant()] = [PSCustomObject]@{
-                            Path         = [string]$fVal.Path
-                            Length       = [long]$fVal.Length
-                            LastWriteUtc = [long]$fVal.LastWriteUtc
+                        if ($null -eq $fVal) { continue }
+                        $fullPath = [string]$fVal.Path
+                        $fileKey = $prop.Name.ToLowerInvariant()
+                        $parentDir = [System.IO.Path]::GetDirectoryName($fullPath)
+                        $dirKey = if (-not [string]::IsNullOrEmpty($parentDir)) { $parentDir.ToLowerInvariant() } else { "" }
+                        $rawUtc = if ($null -ne $fVal.LastWriteUtc) { [long]$fVal.LastWriteUtc } else { 0L }
+                        $safeUtc = if ($rawUtc -gt 0L) { $rawUtc } else { ([datetime]::UtcNow).ToFileTimeUtc() }
+
+                        $entry = [PSCustomObject]@{
+                            Path         = $fullPath
+                            FileKey      = $fileKey
+                            DirKey       = $dirKey
+                            Length       = if ($null -ne $fVal.Length) { [long]$fVal.Length } else { 0L }
+                            LastWriteUtc = $safeUtc
                             Blacklisted  = [bool]$fVal.Blacklisted
                             GroupKey     = [string]$fVal.GroupKey
-                            LastWrite    = [datetime]::FromFileTimeUtc([long]$fVal.LastWriteUtc).ToLocalTime()
+                            LastWrite    = [datetime]::FromFileTimeUtc($safeUtc).ToLocalTime()
+                        }
+
+                        $files[$fileKey] = $entry
+
+                        if (-not [string]::IsNullOrEmpty($dirKey)) {
+                            if (-not $filesByDir.ContainsKey($dirKey)) {
+                                $filesByDir[$dirKey] = New-Object System.Collections.Generic.List[object]
+                            }
+                            [void]$filesByDir[$dirKey].Add($entry)
                         }
                     }
                 }
@@ -204,11 +226,59 @@ function Import-ScanCache {
     }
 
     return [PSCustomObject]@{
-        Path  = $CachePath
-        Dirs  = $dirs
-        Files = $files
-        Dirty = $false
+        Path       = $CachePath
+        Dirs       = $dirs
+        Files      = $files
+        FilesByDir = $filesByDir
+        Dirty      = $false
     }
+}
+
+function Add-OrUpdateCacheEntry {
+    param(
+        $Cache,
+        [string]$FileKey,
+        [string]$DirKey,
+        [string]$FullPath,
+        [long]$Length,
+        [long]$LastWriteUtc,
+        [bool]$Blacklisted,
+        [string]$GroupKey,
+        [datetime]$LastWriteLocal
+    )
+
+    $entry = [PSCustomObject]@{
+        Path         = $FullPath
+        FileKey      = $FileKey
+        DirKey       = $DirKey
+        Length       = $Length
+        LastWriteUtc = $LastWriteUtc
+        Blacklisted  = $Blacklisted
+        GroupKey     = $GroupKey
+        LastWrite    = $LastWriteLocal
+    }
+
+    $Cache.Files[$FileKey] = $entry
+
+    if (-not [string]::IsNullOrEmpty($DirKey)) {
+        if (-not $Cache.FilesByDir.ContainsKey($DirKey)) {
+            $Cache.FilesByDir[$DirKey] = New-Object System.Collections.Generic.List[object]
+        }
+        $list = $Cache.FilesByDir[$DirKey]
+        $replaced = $false
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ($list[$i].FileKey -eq $FileKey) {
+                $list[$i] = $entry
+                $replaced = $true
+                break
+            }
+        }
+        if (-not $replaced) {
+            [void]$list.Add($entry)
+        }
+    }
+
+    $Cache.Dirty = $true
 }
 
 function Save-ScanCache {
@@ -465,6 +535,7 @@ function Get-DuplicatePairs {
     $cachedFilesUsed = 0
     $visitedFileKeys = @{}
     $visitedDirKeys = @{}
+    $pairs = New-Object System.Collections.Generic.List[object]
 
     foreach ($folder in $TargetFolders) {
         if (-not (Test-Path -LiteralPath $folder)) { continue }
@@ -480,8 +551,11 @@ function Get-DuplicatePairs {
                 $visitedDirKeys[$dirKey] = $true
 
                 $dirInfo = New-Object System.IO.DirectoryInfo($dirFull)
-                $dirWriteUtc = $dirInfo.LastWriteTimeUtc.ToFileTimeUtc()
-                $cachedDirWriteUtc = if ($ScanCache.Dirs.ContainsKey($dirKey)) { [long]$ScanCache.Dirs[$dirKey] } else { -1L }
+                $dirWriteUtc = [long]$dirInfo.LastWriteTimeUtc.ToFileTimeUtc()
+                $cachedDirWriteUtc = -1L
+                if ($ScanCache.Dirs.ContainsKey($dirKey) -and $null -ne $ScanCache.Dirs[$dirKey]) {
+                    $cachedDirWriteUtc = [long]$ScanCache.Dirs[$dirKey]
+                }
                 $dirUnchanged = ($cachedDirWriteUtc -eq $dirWriteUtc)
 
                 foreach ($subDir in [System.IO.Directory]::GetDirectories($dirFull)) {
@@ -491,79 +565,106 @@ function Get-DuplicatePairs {
                     }
                 }
 
-                # Fast path: directory timestamp unchanged and all previously cached files in it still exist
-                if ($dirUnchanged) {
-                    $cachedInDir = @($ScanCache.Files.Values | Where-Object {
-                        $p = $_.Path
-                        $parent = [System.IO.Path]::GetDirectoryName($p)
-                        (-not [string]::IsNullOrEmpty($parent)) -and ([string]::Equals($parent, $dirFull, [System.StringComparison]::OrdinalIgnoreCase))
-                    })
+                $diskFiles = New-Object System.Collections.Generic.List[string]
+                foreach ($dfPath in [System.IO.Directory]::GetFiles($dirFull)) {
+                    [void]$diskFiles.Add([string]$dfPath)
+                }
 
-                    if ($cachedInDir.Count -gt 0) {
-                        $allValid = $true
-                        foreach ($cf in $cachedInDir) {
-                            if (-not [System.IO.File]::Exists($cf.Path)) {
-                                $allValid = $false
-                                break
-                            }
-                            $fInfo = New-Object System.IO.FileInfo($cf.Path)
-                            if ($fInfo.Length -ne $cf.Length -or $fInfo.LastWriteTimeUtc.ToFileTimeUtc() -ne $cf.LastWriteUtc) {
-                                $allValid = $false
-                                break
-                            }
-                        }
-
-                        if ($allValid) {
-                            foreach ($cf in $cachedInDir) {
-                                $cfKey = $cf.Path.ToLowerInvariant()
-                                $visitedFileKeys[$cfKey] = $true
-                                $cachedFilesUsed++
-
-                                if ($cf.Blacklisted) {
-                                    $skippedBlacklisted++
-                                    continue
-                                }
-
-                                if (-not $grouped.ContainsKey($cf.GroupKey)) {
-                                    $grouped[$cf.GroupKey] = New-Object System.Collections.Generic.List[object]
-                                }
-                                $grouped[$cf.GroupKey].Add([PSCustomObject]@{
-                                    Path          = $cf.Path
-                                    LastWriteTime = [datetime]::FromFileTimeUtc($cf.LastWriteUtc).ToLocalTime()
-                                })
-                            }
-                            continue
+                $cachedList = New-Object System.Collections.Generic.List[object]
+                if ($ScanCache.FilesByDir.ContainsKey($dirKey)) {
+                    foreach ($item in $ScanCache.FilesByDir[$dirKey]) {
+                        if ($null -ne $item) {
+                            [void]$cachedList.Add($item)
                         }
                     }
                 }
 
-                foreach ($file in [System.IO.Directory]::GetFiles($dirFull)) {
+                # Fast path: directory timestamp and file list match cache with zero per-file metadata calls
+                if ($dirUnchanged -and ($cachedList.Count -gt 0) -and ($cachedList.Count -eq $diskFiles.Count)) {
+                    $nameSet = @{}
+                    $allPresent = $true
+                    foreach ($df in $diskFiles) {
+                        $nameSet[$df.ToLowerInvariant()] = $true
+                    }
+                    foreach ($cf in $cachedList) {
+                        if (-not $nameSet.ContainsKey([string]$cf.FileKey)) {
+                            $allPresent = $false
+                            break
+                        }
+                    }
+
+                    if ($allPresent) {
+                        foreach ($cf in $cachedList) {
+                            $visitedFileKeys[[string]$cf.FileKey] = $true
+                            $cachedFilesUsed++
+
+                            if ([bool]$cf.Blacklisted) {
+                                $skippedBlacklisted++
+                                continue
+                            }
+
+                            $gKey = [string]$cf.GroupKey
+                            if (-not $grouped.ContainsKey($gKey)) {
+                                $grouped[$gKey] = New-Object System.Collections.Generic.List[object]
+                            }
+                            $grouped[$gKey].Add([PSCustomObject]@{
+                                Path          = [string]$cf.Path
+                                LastWriteTime = [datetime]$cf.LastWrite
+                            })
+                        }
+                        continue
+                    }
+                }
+
+                foreach ($file in $diskFiles) {
                     $fileFull = [System.IO.Path]::GetFullPath($file)
                     $fileKey = $fileFull.ToLowerInvariant()
                     $visitedFileKeys[$fileKey] = $true
 
-                    $fInfo = New-Object System.IO.FileInfo($fileFull)
-                    $fLen = $fInfo.Length
-                    $fWriteUtc = $fInfo.LastWriteTimeUtc.ToFileTimeUtc()
-
                     if ($ScanCache.Files.ContainsKey($fileKey)) {
                         $existing = $ScanCache.Files[$fileKey]
-                        if ($existing.Length -eq $fLen -and $existing.LastWriteUtc -eq $fWriteUtc) {
+                        if ($dirUnchanged) {
                             $cachedFilesUsed++
-                            if ($existing.Blacklisted) {
+                            if ([bool]$existing.Blacklisted) {
                                 $skippedBlacklisted++
                                 continue
                             }
-                            if (-not $grouped.ContainsKey($existing.GroupKey)) {
-                                $grouped[$existing.GroupKey] = New-Object System.Collections.Generic.List[object]
+                            $gKey = [string]$existing.GroupKey
+                            if (-not $grouped.ContainsKey($gKey)) {
+                                $grouped[$gKey] = New-Object System.Collections.Generic.List[object]
                             }
-                            $grouped[$existing.GroupKey].Add([PSCustomObject]@{
-                                Path          = $existing.Path
-                                LastWriteTime = $fInfo.LastWriteTime
+                            $grouped[$gKey].Add([PSCustomObject]@{
+                                Path          = [string]$existing.Path
+                                LastWriteTime = [datetime]$existing.LastWrite
+                            })
+                            continue
+                        }
+
+                        $fInfo = New-Object System.IO.FileInfo($fileFull)
+                        $fLen = [long]$fInfo.Length
+                        $fWriteUtc = [long]$fInfo.LastWriteTimeUtc.ToFileTimeUtc()
+
+                        if ([long]$existing.Length -eq $fLen -and [long]$existing.LastWriteUtc -eq $fWriteUtc) {
+                            $cachedFilesUsed++
+                            if ([bool]$existing.Blacklisted) {
+                                $skippedBlacklisted++
+                                continue
+                            }
+                            $gKey = [string]$existing.GroupKey
+                            if (-not $grouped.ContainsKey($gKey)) {
+                                $grouped[$gKey] = New-Object System.Collections.Generic.List[object]
+                            }
+                            $grouped[$gKey].Add([PSCustomObject]@{
+                                Path          = [string]$existing.Path
+                                LastWriteTime = [datetime]$fInfo.LastWriteTime
                             })
                             continue
                         }
                     }
+
+                    $fInfo = New-Object System.IO.FileInfo($fileFull)
+                    $fLen = [long]$fInfo.Length
+                    $fWriteUtc = [long]$fInfo.LastWriteTimeUtc.ToFileTimeUtc()
 
                     $scannedFiles++
                     if ($scannedFiles % 1000 -eq 0) {
@@ -576,14 +677,16 @@ function Get-DuplicatePairs {
                     $normStem = Get-NormalizedStem -Stem $stem
                     $groupKey = "$normStem|$ext"
 
-                    $ScanCache.Files[$fileKey] = [PSCustomObject]@{
-                        Path         = $fileFull
-                        Length       = $fLen
-                        LastWriteUtc = $fWriteUtc
-                        Blacklisted  = $isBlacklisted
-                        GroupKey     = $groupKey
-                    }
-                    $ScanCache.Dirty = $true
+                    Add-OrUpdateCacheEntry `
+                        -Cache $ScanCache `
+                        -FileKey $fileKey `
+                        -DirKey $dirKey `
+                        -FullPath $fileFull `
+                        -Length $fLen `
+                        -LastWriteUtc $fWriteUtc `
+                        -Blacklisted $isBlacklisted `
+                        -GroupKey $groupKey `
+                        -LastWriteLocal $fInfo.LastWriteTime
 
                     if ($isBlacklisted) {
                         $skippedBlacklisted++
@@ -599,8 +702,10 @@ function Get-DuplicatePairs {
                     })
                 }
 
-                $ScanCache.Dirs[$dirKey] = $dirWriteUtc
-                $ScanCache.Dirty = $true
+                if (-not $ScanCache.Dirs.ContainsKey($dirKey) -or ([long]$ScanCache.Dirs[$dirKey] -ne $dirWriteUtc)) {
+                    $ScanCache.Dirs[$dirKey] = $dirWriteUtc
+                    $ScanCache.Dirty = $true
+                }
             }
             catch {
                 Write-Warning "[ERROR] Scanning ${currentDir}: $($_.Exception.Message)"
@@ -609,14 +714,35 @@ function Get-DuplicatePairs {
     }
 
     # Prune deleted files and stale folders from cache
-    $staleFiles = @($ScanCache.Files.Keys | Where-Object { -not $visitedFileKeys.ContainsKey($_) })
+    $staleFiles = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $ScanCache.Files.Keys) {
+        if (-not $visitedFileKeys.ContainsKey($k)) {
+            [void]$staleFiles.Add([string]$k)
+        }
+    }
     foreach ($sf in $staleFiles) {
+        $removed = $ScanCache.Files[$sf]
         [void]$ScanCache.Files.Remove($sf)
+        if ($removed -and $ScanCache.FilesByDir.ContainsKey($removed.DirKey)) {
+            $dirList = $ScanCache.FilesByDir[$removed.DirKey]
+            for ($i = $dirList.Count - 1; $i -ge 0; $i--) {
+                if ($dirList[$i].FileKey -eq $sf) {
+                    $dirList.RemoveAt($i)
+                }
+            }
+        }
         $ScanCache.Dirty = $true
     }
-    $staleDirs = @($ScanCache.Dirs.Keys | Where-Object { -not $visitedDirKeys.ContainsKey($_) })
+
+    $staleDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $ScanCache.Dirs.Keys) {
+        if (-not $visitedDirKeys.ContainsKey($k)) {
+            [void]$staleDirs.Add([string]$k)
+        }
+    }
     foreach ($sd in $staleDirs) {
         [void]$ScanCache.Dirs.Remove($sd)
+        [void]$ScanCache.FilesByDir.Remove($sd)
         $ScanCache.Dirty = $true
     }
 
@@ -627,16 +753,18 @@ function Get-DuplicatePairs {
         Write-Host "Skipped $skippedBlacklisted blacklisted/excluded file(s)."
     }
 
-    $pairs = New-Object System.Collections.Generic.List[object]
     foreach ($fileGroup in $grouped.Values) {
         if ($fileGroup.Count -lt 2) { continue }
 
-        $sorted = @($fileGroup | Sort-Object -Property LastWriteTime -Descending)
+        $sorted = New-Object System.Collections.Generic.List[object]
+        foreach ($entry in ($fileGroup | Sort-Object -Property LastWriteTime -Descending)) {
+            [void]$sorted.Add($entry)
+        }
 
-        $base = $sorted[0].Path
+        $base = [string]$sorted[0].Path
         for ($i = 1; $i -lt $sorted.Count; $i++) {
             $left = $base
-            $right = $sorted[$i].Path
+            $right = [string]$sorted[$i].Path
             $pairKey = Get-PairKey -LeftPath $left -RightPath $right
             if ($ReviewStore.SeenKeys.ContainsKey($pairKey)) {
                 $skippedReviewed++
@@ -667,8 +795,8 @@ function Invoke-AutoPrunePairs {
     $keptBothDocs = 0
 
     foreach ($pair in $Pairs) {
-        $left = $pair.Left
-        $right = $pair.Right
+        $left = [string]$pair.Left
+        $right = [string]$pair.Right
 
         if (-not ((Test-Path -LiteralPath $left) -and (Test-Path -LiteralPath $right))) {
             continue
@@ -854,7 +982,8 @@ function Read-StepWireframeSegments {
     }
 
     if ($segments.Count -eq 0 -and $pointsById.Count -ge 2) {
-        $allPts = @($pointsById.Values)
+        $allPts = New-Object System.Collections.Generic.List[object]
+        foreach ($ptVal in $pointsById.Values) { [void]$allPts.Add($ptVal) }
         $step = [Math]::Max(1, [int][Math]::Floor($allPts.Count / [Math]::Max(1, $MaxSegments)))
         for ($i = 0; $i -lt ($allPts.Count - 1); $i += $step) {
             $segments.Add([PSCustomObject]@{
@@ -883,10 +1012,13 @@ function Read-MeshTriangles {
         $zip = $null
         try {
             $zip = [System.IO.Compression.ZipFile]::OpenRead($FilePath)
-            $modelEntries = @($zip.Entries | Where-Object {
-                $_.FullName.ToLowerInvariant().EndsWith(".model") -or
-                $_.FullName.ToLowerInvariant().EndsWith(".3dmodel")
-            })
+            $modelEntries = New-Object System.Collections.Generic.List[object]
+            foreach ($ze in $zip.Entries) {
+                $zName = $ze.FullName.ToLowerInvariant()
+                if ($zName.EndsWith(".model") -or $zName.EndsWith(".3dmodel")) {
+                    [void]$modelEntries.Add($ze)
+                }
+            }
 
             $palette = @{}
 
@@ -1276,6 +1408,21 @@ function Show-DuplicateReviewer {
         $ReviewStore
     )
 
+    $safeInvoke = {
+        param([scriptblock]$Action)
+        try {
+            & $Action
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Action failed:`n$($_.Exception.Message)",
+                "Error",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+        }
+    }
+
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Duplicate File Reviewer"
     $form.Size = New-Object System.Drawing.Size(980, 650)
@@ -1522,7 +1669,7 @@ function Show-DuplicateReviewer {
     $loadPair = {
         while ($state.Index -lt $Pairs.Count) {
             $p = $Pairs[$state.Index]
-            if ((Test-Path -LiteralPath $p.Left) -and (Test-Path -LiteralPath $p.Right)) {
+            if ((Test-Path -LiteralPath ([string]$p.Left)) -and (Test-Path -LiteralPath ([string]$p.Right))) {
                 break
             }
             $state.Index++
@@ -1540,21 +1687,23 @@ function Show-DuplicateReviewer {
         }
 
         $current = $Pairs[$state.Index]
-        $leftDepth = Get-PathDepth -FullPath $current.Left
-        $rightDepth = Get-PathDepth -FullPath $current.Right
+        $leftPath = [string]$current.Left
+        $rightPath = [string]$current.Right
+        $leftDepth = Get-PathDepth -FullPath $leftPath
+        $rightDepth = Get-PathDepth -FullPath $rightPath
 
         $headerLabel.Text = "Duplicate $($state.Index + 1) of $($Pairs.Count)"
         $depthLabel.Text = "Depths: Left $leftDepth vs Right $rightDepth - choose which to keep"
 
-        & $populateSide $leftSide $current.Left $leftDepth
-        & $populateSide $rightSide $current.Right $rightDepth
+        & $populateSide $leftSide $leftPath $leftDepth
+        & $populateSide $rightSide $rightPath $rightDepth
     }
 
     $deleteSide = {
         param([int]$SideIdx)
         if ($state.Index -ge $Pairs.Count) { return }
         $current = $Pairs[$state.Index]
-        $target = if ($SideIdx -eq 0) { $current.Left } else { $current.Right }
+        $target = if ($SideIdx -eq 0) { [string]$current.Left } else { [string]$current.Right }
 
         try {
             Move-ToBin -FullPath $target
@@ -1577,8 +1726,11 @@ function Show-DuplicateReviewer {
         if ($state.Index -ge $Pairs.Count) { return }
         $current = $Pairs[$state.Index]
         $errors = New-Object System.Collections.Generic.List[string]
+        $targets = New-Object System.Collections.Generic.List[string]
+        [void]$targets.Add([string]$current.Left)
+        [void]$targets.Add([string]$current.Right)
 
-        foreach ($target in @($current.Left, $current.Right)) {
+        foreach ($target in $targets) {
             if (Test-Path -LiteralPath $target) {
                 try {
                     Move-ToBin -FullPath $target
@@ -1604,19 +1756,21 @@ function Show-DuplicateReviewer {
     }
 
     # Keep Left bins Right (index 1); Keep Right bins Left (index 0)
-    $btnKeepLeft.Add_Click({ & $deleteSide 1 })
-    $btnKeepRight.Add_Click({ & $deleteSide 0 })
-    $btnBinBoth.Add_Click($deleteBoth)
+    $btnKeepLeft.Add_Click({ & $safeInvoke { & $deleteSide 1 } })
+    $btnKeepRight.Add_Click({ & $safeInvoke { & $deleteSide 0 } })
+    $btnBinBoth.Add_Click({ & $safeInvoke { & $deleteBoth } })
     $btnKeepBoth.Add_Click({
-        if ($state.Index -lt $Pairs.Count) {
-            $current = $Pairs[$state.Index]
-            [void](Add-KeptPairToStore -Store $ReviewStore -LeftPath $current.Left -RightPath $current.Right -Reason "ui_keep_both")
+        & $safeInvoke {
+            if ($state.Index -lt $Pairs.Count) {
+                $current = $Pairs[$state.Index]
+                [void](Add-KeptPairToStore -Store $ReviewStore -LeftPath ([string]$current.Left) -RightPath ([string]$current.Right) -Reason "ui_keep_both")
+            }
+            $state.Index++
+            & $loadPair
         }
-        $state.Index++
-        & $loadPair
     })
 
-    $form.Add_Shown($loadPair)
+    $form.Add_Shown({ & $safeInvoke $loadPair })
     $form.Add_FormClosing({
         try {
             if ($null -ne $leftSide.PicBox.Image) {
@@ -1657,7 +1811,7 @@ function Main {
         }
 
         $pairs = Get-DuplicatePairs -TargetFolders $Folders -ReviewStore $reviewStore -ScanCache $scanCache
-        if ($pairs.Count -eq 0) {
+        if ($null -eq $pairs -or $pairs.Count -eq 0) {
             Write-Host "No duplicate files found."
             return
         }
