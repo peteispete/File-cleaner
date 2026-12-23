@@ -4,9 +4,12 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
 
 $ScriptDir = if (-not [string]::IsNullOrEmpty($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
 $ReviewJsonPath = [System.IO.Path]::Combine($ScriptDir, "review.json")
+$CheckedJsonPath = [System.IO.Path]::Combine($ScriptDir, "checked.json")
 $ScanCacheJsonPath = [System.IO.Path]::Combine($ScriptDir, "scan-cache.json")
 
 $Folders = @(
@@ -48,6 +51,7 @@ $AutoKeepStems = @(
 $IgnoreParenTags = @("ams")
 
 $ImageExts   = @(".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+$VideoExts   = @(".mp4", ".mov", ".avi", ".wmv", ".webm", ".m4v")
 $TextExts    = @(".txt", ".md", ".csv", ".py", ".json", ".log")
 $Model3DExts = @(".stl", ".obj", ".3mf", ".step", ".stp")
 
@@ -70,10 +74,21 @@ $PurpleDark   = [System.Drawing.ColorTranslator]::FromHtml("#4c1d95")
 $FgText       = [System.Drawing.ColorTranslator]::FromHtml("#f3e8ff")
 $FgMuted      = [System.Drawing.ColorTranslator]::FromHtml("#b794f4")
 
+function Normalize-ComparablePath {
+    param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($FilePath)) { return "" }
+    try {
+        return [System.IO.Path]::GetFullPath($FilePath.Trim()).TrimEnd('\', '/').ToLowerInvariant()
+    }
+    catch {
+        return $FilePath.Trim().TrimEnd('\', '/').ToLowerInvariant()
+    }
+}
+
 function Get-PairKey {
     param([string]$LeftPath, [string]$RightPath)
-    $a = [System.IO.Path]::GetFullPath($LeftPath).ToLowerInvariant()
-    $b = [System.IO.Path]::GetFullPath($RightPath).ToLowerInvariant()
+    $a = Normalize-ComparablePath -FilePath $LeftPath
+    $b = Normalize-ComparablePath -FilePath $RightPath
     if ([string]::Compare($a, $b, [System.StringComparison]::Ordinal) -le 0) {
         return "$a||$b"
     }
@@ -92,17 +107,22 @@ function Import-ReviewStore {
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
                 $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
                 foreach ($item in @($parsed)) {
-                    if ($null -eq $item -or [string]::IsNullOrWhiteSpace($item.Left) -or [string]::IsNullOrWhiteSpace($item.Right)) {
+                    if ($null -eq $item) { continue }
+                    $leftVal = if ($item.PSObject.Properties.Name -contains "Left") { [string]$item.Left } else { "" }
+                    $rightVal = if ($item.PSObject.Properties.Name -contains "Right") { [string]$item.Right } else { "" }
+                    if ([string]::IsNullOrWhiteSpace($leftVal) -or [string]::IsNullOrWhiteSpace($rightVal)) {
                         continue
                     }
-                    $key = Get-PairKey -LeftPath $item.Left -RightPath $item.Right
+                    $key = Get-PairKey -LeftPath $leftVal -RightPath $rightVal
                     if (-not $seenKeys.ContainsKey($key)) {
                         $seenKeys[$key] = $true
+                        $reasonVal = if ($item.PSObject.Properties.Name -contains "Reason" -and -not [string]::IsNullOrWhiteSpace([string]$item.Reason)) { [string]$item.Reason } else { "auto_keep_doc" }
+                        $savedVal = if ($item.PSObject.Properties.Name -contains "SavedAt") { [string]$item.SavedAt } else { "" }
                         $entries.Add([PSCustomObject]@{
-                            Left    = [System.IO.Path]::GetFullPath($item.Left)
-                            Right   = [System.IO.Path]::GetFullPath($item.Right)
-                            Reason  = if ($item.Reason) { [string]$item.Reason } else { "ui_keep_both" }
-                            SavedAt = if ($item.SavedAt) { [string]$item.SavedAt } else { "" }
+                            Left    = [System.IO.Path]::GetFullPath($leftVal)
+                            Right   = [System.IO.Path]::GetFullPath($rightVal)
+                            Reason  = $reasonVal
+                            SavedAt = $savedVal
                         })
                     }
                 }
@@ -120,10 +140,81 @@ function Import-ReviewStore {
     }
 }
 
+function Import-CheckedStore {
+    param([string]$JsonPath)
+
+    $entries = New-Object System.Collections.Generic.List[object]
+    $seenKeys = @{}
+    $checkedFiles = @{}
+
+    if (Test-Path -LiteralPath $JsonPath) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($JsonPath, [System.Text.Encoding]::UTF8)
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
+                foreach ($item in @($parsed)) {
+                    if ($null -eq $item) { continue }
+                    $leftVal = if ($item.PSObject.Properties.Name -contains "Left") { [string]$item.Left } else { "" }
+                    $rightVal = if ($item.PSObject.Properties.Name -contains "Right") { [string]$item.Right } else { "" }
+                    if ([string]::IsNullOrWhiteSpace($leftVal) -or [string]::IsNullOrWhiteSpace($rightVal)) {
+                        continue
+                    }
+                    $normLeft = Normalize-ComparablePath -FilePath $leftVal
+                    $normRight = Normalize-ComparablePath -FilePath $rightVal
+                    $key = Get-PairKey -LeftPath $leftVal -RightPath $rightVal
+                    if (-not $seenKeys.ContainsKey($key)) {
+                        $seenKeys[$key] = $true
+                        $checkedFiles[$normLeft] = $true
+                        $checkedFiles[$normRight] = $true
+                        $reasonVal = if ($item.PSObject.Properties.Name -contains "Reason" -and -not [string]::IsNullOrWhiteSpace([string]$item.Reason)) { [string]$item.Reason } else { "ui_keep_both" }
+                        $savedVal = if ($item.PSObject.Properties.Name -contains "SavedAt") { [string]$item.SavedAt } else { "" }
+                        $entries.Add([PSCustomObject]@{
+                            Left    = [System.IO.Path]::GetFullPath($leftVal)
+                            Right   = [System.IO.Path]::GetFullPath($rightVal)
+                            Reason  = $reasonVal
+                            SavedAt = $savedVal
+                        })
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Warning "[ERROR] Could not read checked store '$JsonPath': $($_.Exception.Message)"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Path         = $JsonPath
+        Entries      = $entries
+        SeenKeys     = $seenKeys
+        CheckedFiles = $checkedFiles
+    }
+}
+
 function Save-ReviewStore {
     param($Store)
+    if ($null -eq $Store) { return }
 
-    $jsonText = @($Store.Entries) | ConvertTo-Json -Depth 4
+    $parentDir = [System.IO.Path]::GetDirectoryName($Store.Path)
+    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir)) {
+        [System.IO.Directory]::CreateDirectory($parentDir) | Out-Null
+    }
+
+    $cleanList = @()
+    foreach ($e in $Store.Entries) {
+        if ($null -eq $e) { continue }
+        $cleanList += [PSCustomObject]@{
+            Left    = [string]$e.Left
+            Right   = [string]$e.Right
+            Reason  = [string]$e.Reason
+            SavedAt = [string]$e.SavedAt
+        }
+    }
+
+    $jsonText = ConvertTo-Json -InputObject @($cleanList) -Depth 4
+    if ([string]::IsNullOrWhiteSpace($jsonText)) {
+        $jsonText = "[]"
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
     for ($attempt = 1; $attempt -le 5; $attempt++) {
@@ -157,14 +248,63 @@ function Add-KeptPairToStore {
         return $false
     }
     $Store.SeenKeys[$key] = $true
-    $Store.Entries.Add([PSCustomObject]@{
+    $entry = [PSCustomObject]@{
         Left    = [System.IO.Path]::GetFullPath($LeftPath)
         Right   = [System.IO.Path]::GetFullPath($RightPath)
         Reason  = $Reason
         SavedAt = (Get-Date).ToString("o")
-    })
+    }
+    $Store.Entries.Add($entry)
     Save-ReviewStore -Store $Store
     return $true
+}
+
+function Add-CheckedPairToStore {
+    param(
+        $Store,
+        [string]$LeftPath,
+        [string]$RightPath,
+        [string]$Reason = "ui_keep_both"
+    )
+    $key = Get-PairKey -LeftPath $LeftPath -RightPath $RightPath
+    $normLeft = Normalize-ComparablePath -FilePath $LeftPath
+    $normRight = Normalize-ComparablePath -FilePath $RightPath
+    $Store.CheckedFiles[$normLeft] = $true
+    $Store.CheckedFiles[$normRight] = $true
+
+    if ($Store.SeenKeys.ContainsKey($key)) {
+        Save-ReviewStore -Store $Store
+        return $false
+    }
+    $Store.SeenKeys[$key] = $true
+    $entry = [PSCustomObject]@{
+        Left    = [System.IO.Path]::GetFullPath($LeftPath)
+        Right   = [System.IO.Path]::GetFullPath($RightPath)
+        Reason  = $Reason
+        SavedAt = (Get-Date).ToString("o")
+    }
+    $Store.Entries.Add($entry)
+    Save-ReviewStore -Store $Store
+    return $true
+}
+
+function Test-PairAlreadyChecked {
+    param(
+        $CheckedStore,
+        [string]$LeftPath,
+        [string]$RightPath
+    )
+    if ($null -eq $CheckedStore) { return $false }
+    $key = Get-PairKey -LeftPath $LeftPath -RightPath $RightPath
+    if ($CheckedStore.SeenKeys.ContainsKey($key)) {
+        return $true
+    }
+    $normLeft = Normalize-ComparablePath -FilePath $LeftPath
+    $normRight = Normalize-ComparablePath -FilePath $RightPath
+    if ($CheckedStore.CheckedFiles.ContainsKey($normLeft) -or $CheckedStore.CheckedFiles.ContainsKey($normRight)) {
+        return $true
+    }
+    return $false
 }
 
 function Import-ScanCache {
@@ -526,6 +666,7 @@ function Get-DuplicatePairs {
     param(
         [string[]]$TargetFolders,
         $ReviewStore,
+        $CheckedStore,
         $ScanCache
     )
     $grouped = @{}
@@ -535,6 +676,7 @@ function Get-DuplicatePairs {
     $cachedFilesUsed = 0
     $visitedFileKeys = @{}
     $visitedDirKeys = @{}
+    $queuedFiles = @{}
     $pairs = New-Object System.Collections.Generic.List[object]
 
     foreach ($folder in $TargetFolders) {
@@ -579,7 +721,6 @@ function Get-DuplicatePairs {
                     }
                 }
 
-                # Fast path: directory timestamp and file list match cache with zero per-file metadata calls
                 if ($dirUnchanged -and ($cachedList.Count -gt 0) -and ($cachedList.Count -eq $diskFiles.Count)) {
                     $nameSet = @{}
                     $allPresent = $true
@@ -713,7 +854,6 @@ function Get-DuplicatePairs {
         }
     }
 
-    # Prune deleted files and stale folders from cache
     $staleFiles = New-Object System.Collections.Generic.List[string]
     foreach ($k in $ScanCache.Files.Keys) {
         if (-not $visitedFileKeys.ContainsKey($k)) {
@@ -762,23 +902,34 @@ function Get-DuplicatePairs {
         }
 
         $base = [string]$sorted[0].Path
+        $baseKey = Normalize-ComparablePath -FilePath $base
+        if ($queuedFiles.ContainsKey($baseKey)) { continue }
+
         for ($i = 1; $i -lt $sorted.Count; $i++) {
             $left = $base
             $right = [string]$sorted[$i].Path
+            $rightKey = Normalize-ComparablePath -FilePath $right
+            if ($queuedFiles.ContainsKey($rightKey)) { continue }
+
             $pairKey = Get-PairKey -LeftPath $left -RightPath $right
-            if ($ReviewStore.SeenKeys.ContainsKey($pairKey)) {
+            $alreadyChecked = Test-PairAlreadyChecked -CheckedStore $CheckedStore -LeftPath $left -RightPath $right
+            if ($ReviewStore.SeenKeys.ContainsKey($pairKey) -or $alreadyChecked) {
                 $skippedReviewed++
-                continue
+                break
             }
+
+            $queuedFiles[$baseKey] = $true
+            $queuedFiles[$rightKey] = $true
             $pairs.Add([PSCustomObject]@{
                 Left  = $left
                 Right = $right
             })
+            break
         }
     }
 
     if ($skippedReviewed -gt 0) {
-        Write-Host "Skipped $skippedReviewed already-recorded pair(s) from review.json."
+        Write-Host "Skipped $skippedReviewed already-recorded pair(s) from review.json / checked.json."
     }
 
     return $pairs
@@ -911,6 +1062,180 @@ function Convert-HexColorToDrawingColor {
         return [System.Drawing.Color]::FromArgb(185, $r, $g, $b)
     }
     return $Fallback
+}
+
+function New-WebpPreviewBitmap {
+    param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath)) {
+        return $null
+    }
+
+    try {
+        $uri = New-Object System.Uri($FilePath)
+        $decoder = [System.Windows.Media.Imaging.BitmapDecoder]::Create(
+            $uri,
+            [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat,
+            [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        )
+        if ($null -eq $decoder -or $decoder.Frames.Count -eq 0) {
+            return $null
+        }
+
+        $frame = $decoder.Frames[0]
+        $converted = New-Object System.Windows.Media.Imaging.FormatConvertedBitmap
+        $converted.BeginInit()
+        $converted.Source = $frame
+        $converted.DestinationFormat = [System.Windows.Media.PixelFormats]::Bgra32
+        $converted.EndInit()
+        $converted.Freeze()
+
+        $w = [int]$converted.PixelWidth
+        $h = [int]$converted.PixelHeight
+        if ($w -le 0 -or $h -le 0) {
+            return $null
+        }
+
+        $bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $rect = New-Object System.Drawing.Rectangle(0, 0, $w, $h)
+        $bmpData = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        try {
+            $stride = $bmpData.Stride
+            $converted.CopyPixels(
+                [System.Windows.Int32Rect]::new(0, 0, $w, $h),
+                $bmpData.Scan0,
+                ($stride * $h),
+                $stride
+            )
+        }
+        finally {
+            $bmp.UnlockBits($bmpData)
+        }
+
+        return $bmp
+    }
+    catch {
+        return $null
+    }
+}
+
+function New-VideoPreviewBitmap {
+    param(
+        [string]$FilePath,
+        [int]$MaxWidth = 640,
+        [int]$MaxHeight = 420
+    )
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath)) {
+        return $null
+    }
+
+    $player = $null
+    try {
+        $player = New-Object System.Windows.Media.MediaPlayer
+        $player.Volume = 0.0
+        $player.IsMuted = $true
+        $player.ScrubbingEnabled = $true
+
+        $uri = New-Object System.Uri($FilePath)
+        $player.Open($uri)
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(4)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            [System.Windows.Forms.Application]::DoEvents()
+            if ($player.NaturalVideoWidth -gt 0 -and $player.NaturalVideoHeight -gt 0) {
+                break
+            }
+            if ($player.HasAudio -eq $false -and $player.NaturalDuration.HasTimeSpan -and $player.NaturalDuration.TimeSpan.TotalMilliseconds -gt 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 30
+        }
+
+        $vidW = [int]$player.NaturalVideoWidth
+        $vidH = [int]$player.NaturalVideoHeight
+        if ($vidW -le 0 -or $vidH -le 0) {
+            return $null
+        }
+
+        $player.Position = [TimeSpan]::Zero
+        Start-Sleep -Milliseconds 80
+        [System.Windows.Forms.Application]::DoEvents()
+
+        $scale = [Math]::Min(1.0, [Math]::Min(([double]$MaxWidth / [double]$vidW), ([double]$MaxHeight / [double]$vidH)))
+        $outW = [Math]::Max(1, [int][Math]::Round($vidW * $scale))
+        $outH = [Math]::Max(1, [int][Math]::Round($vidH * $scale))
+
+        $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($outW, $outH, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
+        $dv = New-Object System.Windows.Media.DrawingVisual
+        $dc = $dv.RenderOpen()
+        try {
+            $dc.DrawVideo($player, [System.Windows.Rect]::new(0, 0, $outW, $outH))
+        }
+        finally {
+            $dc.Close()
+        }
+        $rtb.Render($dv)
+
+        $converted = New-Object System.Windows.Media.Imaging.FormatConvertedBitmap
+        $converted.BeginInit()
+        $converted.Source = $rtb
+        $converted.DestinationFormat = [System.Windows.Media.PixelFormats]::Bgra32
+        $converted.EndInit()
+        $converted.Freeze()
+
+        $bmp = New-Object System.Drawing.Bitmap($outW, $outH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $rect = New-Object System.Drawing.Rectangle(0, 0, $outW, $outH)
+        $bmpData = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        try {
+            $stride = $bmpData.Stride
+            $converted.CopyPixels(
+                [System.Windows.Int32Rect]::new(0, 0, $outW, $outH),
+                $bmpData.Scan0,
+                ($stride * $outH),
+                $stride
+            )
+        }
+        finally {
+            $bmp.UnlockBits($bmpData)
+        }
+
+        $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $gfx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $badgeRect = New-Object System.Drawing.Rectangle(8, 8, 76, 22)
+            $badgeBg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(190, 12, 9, 20))
+            $badgePen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(210, 159, 103, 255), 1.0)
+            $badgeFont = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+            $badgeText = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(243, 232, 255))
+            try {
+                $gfx.FillRectangle($badgeBg, $badgeRect)
+                $gfx.DrawRectangle($badgePen, $badgeRect)
+                $gfx.DrawString("VIDEO FILE", $badgeFont, $badgeText, 14, 12)
+            }
+            finally {
+                $badgeBg.Dispose()
+                $badgePen.Dispose()
+                $badgeFont.Dispose()
+                $badgeText.Dispose()
+            }
+        }
+        finally {
+            $gfx.Dispose()
+        }
+
+        return $bmp
+    }
+    catch {
+        return $null
+    }
+    finally {
+        if ($null -ne $player) {
+            try {
+                $player.Stop()
+                $player.Close()
+            }
+            catch { }
+        }
+    }
 }
 
 function Read-StepWireframeSegments {
@@ -1405,7 +1730,8 @@ function Open-FileExternally {
 function Show-DuplicateReviewer {
     param(
         [System.Collections.Generic.List[object]]$Pairs,
-        $ReviewStore
+        $ReviewStore,
+        $CheckedStore
     )
 
     $safeInvoke = {
@@ -1414,8 +1740,9 @@ function Show-DuplicateReviewer {
             & $Action
         }
         catch {
+            $detail = "$($_.Exception.Message)`n`n$($_.ScriptStackTrace)"
             [System.Windows.Forms.MessageBox]::Show(
-                "Action failed:`n$($_.Exception.Message)",
+                "Action failed:`n$detail",
                 "Error",
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Error
@@ -1618,19 +1945,46 @@ function Show-DuplicateReviewer {
         if ($ImageExts -contains $ext) {
             try {
                 $bytes = [System.IO.File]::ReadAllBytes($FilePath)
-                $ms = New-Object System.IO.MemoryStream(, $bytes)
+                $ms = [System.IO.MemoryStream]::new($bytes)
                 $img = [System.Drawing.Image]::FromStream($ms)
                 $Side.PicBox.Image = $img
                 $Side.PicBox.Visible = $true
                 $Side.TextPreview.Visible = $false
                 return
             }
+            catch {
+                if ($ext -eq ".webp") {
+                    try {
+                        $webpBmp = New-WebpPreviewBitmap -FilePath $FilePath
+                        if ($null -ne $webpBmp) {
+                            $Side.PicBox.Image = $webpBmp
+                            $Side.PicBox.Visible = $true
+                            $Side.TextPreview.Visible = $false
+                            return
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+        elseif ($VideoExts -contains $ext) {
+            try {
+                $w = [Math]::Max(320, [int]$Side.PicBox.Width)
+                $h = [Math]::Max(200, [int]$Side.PicBox.Height)
+                $vidBmp = New-VideoPreviewBitmap -FilePath $FilePath -MaxWidth $w -MaxHeight $h
+                if ($null -ne $vidBmp) {
+                    $Side.PicBox.Image = $vidBmp
+                    $Side.PicBox.Visible = $true
+                    $Side.TextPreview.Visible = $false
+                    return
+                }
+            }
             catch { }
         }
         elseif ($Model3DExts -contains $ext) {
             try {
-                $w = [Math]::Max(240, $Side.PicBox.Width)
-                $h = [Math]::Max(160, $Side.PicBox.Height)
+                $w = [Math]::Max(240, [int]$Side.PicBox.Width)
+                $h = [Math]::Max(160, [int]$Side.PicBox.Height)
                 $meshBmp = New-Model3DPreviewBitmap -FilePath $FilePath -Width $w -Height $h
                 if ($null -ne $meshBmp) {
                     $Side.PicBox.Image = $meshBmp
@@ -1669,7 +2023,11 @@ function Show-DuplicateReviewer {
     $loadPair = {
         while ($state.Index -lt $Pairs.Count) {
             $p = $Pairs[$state.Index]
-            if ((Test-Path -LiteralPath ([string]$p.Left)) -and (Test-Path -LiteralPath ([string]$p.Right))) {
+            $lPath = [string]$p.Left
+            $rPath = [string]$p.Right
+            $pKey = Get-PairKey -LeftPath $lPath -RightPath $rPath
+            $alreadyChecked = Test-PairAlreadyChecked -CheckedStore $CheckedStore -LeftPath $lPath -RightPath $rPath
+            if (-not $ReviewStore.SeenKeys.ContainsKey($pKey) -and -not $alreadyChecked -and (Test-Path -LiteralPath $lPath) -and (Test-Path -LiteralPath $rPath)) {
                 break
             }
             $state.Index++
@@ -1763,7 +2121,10 @@ function Show-DuplicateReviewer {
         & $safeInvoke {
             if ($state.Index -lt $Pairs.Count) {
                 $current = $Pairs[$state.Index]
-                [void](Add-KeptPairToStore -Store $ReviewStore -LeftPath ([string]$current.Left) -RightPath ([string]$current.Right) -Reason "ui_keep_both")
+                $added = Add-CheckedPairToStore -Store $CheckedStore -LeftPath ([string]$current.Left) -RightPath ([string]$current.Right) -Reason "ui_keep_both"
+                if ($added) {
+                    Write-Host "[CHECKED KEEP BOTH - SAVED TO checked.json] $([string]$current.Left) | $([string]$current.Right)"
+                }
             }
             $state.Index++
             & $loadPair
@@ -1773,6 +2134,8 @@ function Show-DuplicateReviewer {
     $form.Add_Shown({ & $safeInvoke $loadPair })
     $form.Add_FormClosing({
         try {
+            Save-ReviewStore -Store $ReviewStore
+            Save-ReviewStore -Store $CheckedStore
             if ($null -ne $leftSide.PicBox.Image) {
                 $imgL = $leftSide.PicBox.Image
                 $leftSide.PicBox.Image = $null
@@ -1803,6 +2166,9 @@ function Main {
 
     try {
         $reviewStore = Import-ReviewStore -JsonPath $ReviewJsonPath
+        $checkedStore = Import-CheckedStore -JsonPath $CheckedJsonPath
+        Write-Host "Review store: $($reviewStore.Path) | Loaded pairs: $($reviewStore.SeenKeys.Count)"
+        Write-Host "Checked store: $($checkedStore.Path) | Loaded pairs: $($checkedStore.SeenKeys.Count)"
         $scanCache = Import-ScanCache -CachePath $ScanCacheJsonPath
 
         $exeTrashed = Invoke-AutoBinOldDownloadsExe -DownloadsDir $DownloadsFolder
@@ -1810,7 +2176,7 @@ function Main {
             Write-Host "Sent $exeTrashed old .exe file(s) in Downloads to the bin."
         }
 
-        $pairs = Get-DuplicatePairs -TargetFolders $Folders -ReviewStore $reviewStore -ScanCache $scanCache
+        $pairs = Get-DuplicatePairs -TargetFolders $Folders -ReviewStore $reviewStore -CheckedStore $checkedStore -ScanCache $scanCache
         if ($null -eq $pairs -or $pairs.Count -eq 0) {
             Write-Host "No duplicate files found."
             return
@@ -1824,9 +2190,11 @@ function Main {
             return
         }
 
-        Show-DuplicateReviewer -Pairs $pruneResult.RemainingForUi -ReviewStore $reviewStore
+        Show-DuplicateReviewer -Pairs $pruneResult.RemainingForUi -ReviewStore $reviewStore -CheckedStore $checkedStore
     }
     finally {
+        Save-ReviewStore -Store $ReviewStore
+        Save-ReviewStore -Store $CheckedStore
         if ($mutexCreated) {
             try { $mutex.ReleaseMutex() } catch { }
         }
